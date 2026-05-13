@@ -70,6 +70,8 @@ See [quickstart/README.md](./quickstart/) for the full flow end to end.
 
 This repo includes [SKILL.md](./SKILL.md) — a skill file for Claude, Cursor, and other AI coding assistants. Load it to give your assistant full knowledge of the Frameloop API so it can generate correct payloads without hallucinating field names.
 
+For a walkthrough of using this with OpenClaw-style agent workflows, read [How to Automate Video Production Using OpenClaw](https://frameloop.ai/blog/how-to-automate-video-production-using-openclaw).
+
 ---
 
 ## Contributing
