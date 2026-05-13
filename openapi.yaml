@@ -1,0 +1,1389 @@
+openapi: 3.1.0
+info:
+  title: Frameloop Public API
+  version: v1
+  description: Public API for project creation, render orchestration, and account credit checks.
+servers:
+  - url: https://frameloop.ai
+security:
+  - bearerAuth: []
+tags:
+  - name: Options
+  - name: Characters
+  - name: Project
+  - name: Render
+  - name: Account
+paths:
+  /api/v1/options:
+    get:
+      tags: [Options]
+      summary: Get supported request options
+      description: Returns supported values for request construction such as voices, music, aspect ratios, caption presets, and modes. 
+      responses:
+        "200":
+          description: Options response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OptionsResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/characters:
+    get:
+      tags: [Characters]
+      summary: List saved characters
+      description: >
+        Returns characters saved to your account (same library as the Character Store UI).
+        Use each item's `id` in `POST /api/v1/project` `characters[]` (id-only references).
+        To add a character, use `POST /api/v1/characters`; to remove one, `DELETE /api/v1/characters/{id}`.
+      parameters:
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Pagination cursor from the previous response's `nextCursor`.
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated character list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CharactersListEnvelope"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+    post:
+      tags: [Characters]
+      summary: Create a saved character (image upload)
+      description: >
+        Creates a character in your library from an image (JPEG, PNG, or WebP). Plan-tier storage limits apply.
+        Send JSON with `name` and `imageUrl` (HTTPS), or `multipart/form-data` with fields `name` and `image`.
+        After creation, reference the returned `id` from `POST /api/v1/project` `characters`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CharacterCreateJsonRequest"
+          multipart/form-data:
+            schema:
+              type: object
+              required: [name, image]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                image:
+                  type: string
+                  format: binary
+                  description: JPEG, PNG, or WebP image file.
+      responses:
+        "201":
+          description: Character created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CharacterCreateEnvelope"
+        "402":
+          description: Free tier — character library not available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Character storage limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/characters/{id}:
+    delete:
+      tags: [Characters]
+      summary: Delete a saved character
+      description: >
+        Soft-deletes the character from your library. Existing projects keep their stored snapshot of resolved characters.
+      parameters:
+        - $ref: "#/components/parameters/CharacterId"
+      responses:
+        "204":
+          description: Character removed
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/project:
+    post:
+      tags: [Project]
+      summary: Create project generation task
+      description: >
+        Creates a generation project and starts orchestration immediately.
+        If the same payload is replayed with the same idempotency key, the API returns the original data snapshot.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProjectCreateRequest"
+      responses:
+        "201":
+          description: Project created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectCreateResponse"
+        "200":
+          description: Idempotent replay of a previously created project request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectCreateResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/project/estimate:
+    post:
+      tags: [Project]
+      summary: Estimate project credits
+      description: >
+        Accepts the same payload as project creation and returns estimated credits.
+        No project is created and no credits are charged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/ProjectCreateRequest"
+                - type: object
+                  properties:
+                    pacing:
+                      type: string
+                      enum: [slow, medium, fast]
+                      default: medium
+      responses:
+        "200":
+          description: Credit estimate response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectEstimateResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/project/{projectId}:
+    get:
+      tags: [Project]
+      summary: Get project status
+      description: >
+        Gets project status and synchronizes create-task progress.
+        When `status` is `complete`, `data` includes `scenes` with primary media per scene.
+        For other statuses, `scenes` is omitted (no stock-provider API calls on this route).
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      responses:
+        "200":
+          description: Project details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectStatusResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+    patch:
+      tags: [Project]
+      summary: Batch update project (scene media, music, and captions)
+      description: >
+        Applies one or more actions in order. Supports replace_scene_media (stock or custom video),
+        set_music (change background music and/or editor music settings), and set_captions (partial
+        caption settings; same field shape as project create `captions`). For replace_scene_media,
+        use stockVideoId for stock footage (from GET stock-suggestions or GET project scenes media),
+        or url alone for a custom hosted video — exactly one of stockVideoId or url per action. For
+        set_music, use the `music` object (recommended; partial update like captions) **or** legacy
+        top-level musicId / customMusicUrl — never both. Inside `music`, provide `id` (options
+        ids, no_music, auto) or `customMusicUrl` (external mp3), not both; optional volume/startTime/
+        fade fields merge with stored values. At most one set_music per request. For set_captions,
+        provide `captions` with at least one field; omitted fields keep their current stored values.
+        At most one set_captions per request. set_music and set_captions are only applied when the project
+        status is complete (after finalization); otherwise those actions return failed. musicId auto
+        is resolved using the project's stored transcript summary. Changing project data does not
+        update an already-rendered video; start a new render to bake changes into the MP4.
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchProjectRequest"
+      responses:
+        "200":
+          description: Per-action results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PatchProjectResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/project/{projectId}/scenes/{sceneId}/stock-suggestions:
+    get:
+      tags: [Project]
+      summary: Get stock video suggestions for a scene
+      description: >
+        Returns bounded stock video suggestions for the scene. Each item includes stockVideoId
+        for use with PATCH replace_scene_media, plus keyword and a convenience playback url.
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+        - $ref: "#/components/parameters/SceneId"
+      responses:
+        "200":
+          description: Suggestions for the scene
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockSuggestionsResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/project/{projectId}/render:
+    post:
+      tags: [Render]
+      summary: Trigger project render
+      description: >
+        Triggers final render orchestration for a project.
+        If a render is already in progress, API still returns 201 with active task details.
+        If replayed with matching idempotency key + payload, API returns 200 with original data snapshot.
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RenderStartRequest"
+      responses:
+        "201":
+          description: Render started or already in progress
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RenderStartResponse"
+        "200":
+          description: Idempotent replay of a previous render start
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RenderStartResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+    get:
+      tags: [Render]
+      summary: Get render status
+      description: Gets latest render task status and progress.
+      parameters:
+        - $ref: "#/components/parameters/ProjectId"
+      responses:
+        "200":
+          description: Render status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RenderStatusResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/account/credits:
+    get:
+      tags: [Account]
+      summary: Get account credits
+      description: Returns account credit balance breakdown.
+      responses:
+        "200":
+          description: Credits breakdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreditsResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: API key
+
+  parameters:
+    ProjectId:
+      in: path
+      name: projectId
+      required: true
+      schema:
+        type: string
+      description: Project identifier.
+
+    SceneId:
+      in: path
+      name: sceneId
+      required: true
+      schema:
+        type: string
+      description: Scene identifier from GET project `scenes[].id`.
+
+    CharacterId:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+      description: Character id from GET /api/v1/characters.
+
+  responses:
+    ErrorResponse:
+      description: Error response
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ApiMeta:
+      type: object
+      required: [requestId, version]
+      properties:
+        requestId:
+          type: string
+          format: uuid
+          description: Request identifier generated by Frameloop.
+        version:
+          type: string
+          example: v1
+
+    ErrorObject:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - AUTH_INVALID_API_KEY
+            - AUTH_KEY_REVOKED
+            - CREDITS_INSUFFICIENT
+            - CONCURRENCY_LIMIT_EXCEEDED
+            - VALIDATION_INVALID_FIELD
+            - PROJECT_UNSUPPORTED_TASK_TYPE
+            - RENDER_ALREADY_IN_PROGRESS
+            - RATE_LIMIT_EXCEEDED
+            - IDEMPOTENCY_CONFLICT
+            - RESOURCE_NOT_FOUND
+            - INTERNAL_ERROR
+            - CHARACTER_NOT_FOUND
+            - CHARACTER_LIMIT_REACHED
+            - CHARACTER_FREE_TIER_BLOCKED
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+          nullable: true
+
+    ErrorResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [error]
+          properties:
+            error:
+              $ref: "#/components/schemas/ErrorObject"
+
+    RequestFields:
+      type: object
+      properties:
+        inputType:
+          type: array
+          items:
+            type: string
+            enum: [script, idea]
+        aspectRatio:
+          type: array
+          items:
+            type: string
+            enum: ["9:16", "16:9", "1:1"]
+        videoType:
+          type: array
+          items:
+            type: string
+            enum: [ai_image_video, ai_animated_video, stock_video]
+        imageModel:
+          type: array
+          description: >
+            Image quality for ai_image_video: standard (fast), advanced (mid-tier),
+            premium (high fidelity), max (highest tier). For ai_animated_video still
+            scenes, the tier is driven by animationModel (estimate for exact credits);
+            imageModel applies only when making ai_image_video.
+          items:
+            type: string
+            enum: [standard, advanced, premium, max]
+        animationModel:
+          type: array
+          description: >
+            Animation quality for ai_animated_video: standard, advanced,
+            premium, max. Each tier maps to a fixed base still-image model (upgraded when
+            character reference limits require it); omit for default standard.
+          items:
+            type: string
+            enum: [standard, advanced, premium, max]
+        animationResolution:
+          type: array
+          description: >
+            Output resolution for ai_animated_video I2V: 720p (default) or 1080p.
+            1080p requires a Standard subscription tier or higher.
+          items:
+            type: string
+            enum: [720p, 1080p]
+        pacing:
+          type: array
+          items:
+            type: string
+            enum: [slow, medium, fast]
+        storyType:
+          type: array
+          items:
+            type: string
+        voiceProvider:
+          type: array
+          items:
+            type: string
+            enum: [standard, premium]
+        captions:
+          type: string
+          description: Optional nested object on create; see captionOptions for allowed values.
+
+    VisualStyleOption:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        previewImage:
+          type: string
+          nullable: true
+
+    VoiceOption:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+
+    MusicOption:
+      type: object
+      required: [id, url, name]
+      properties:
+        id:
+          type: string
+        url:
+          type: string
+        name:
+          type: string
+
+    CaptionStyleOption:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+          description: Use as captions.style on create (e.g. NOAH, FRAMELOOP).
+        name:
+          type: string
+
+    CaptionOptions:
+      type: object
+      required: [styles, alignments, fontSizeScale, highlightColor, textCase]
+      properties:
+        styles:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaptionStyleOption"
+        alignments:
+          type: array
+          items:
+            type: string
+            enum: [top, middle, bottom]
+        fontSizeScale:
+          type: object
+          required: [min, max, step, default]
+          description: >
+            Matches GET /api/v1/options response; use these bounds when setting
+            captions.fontSizeScale on create/estimate.
+          example:
+            min: 0
+            max: 2
+            step: 0.05
+            default: 1
+          properties:
+            min:
+              type: number
+              minimum: 0
+              default: 0
+            max:
+              type: number
+              maximum: 2
+              default: 2
+            step:
+              type: number
+              multipleOf: 0.05
+              default: 0.05
+            default:
+              type: number
+              minimum: 0
+              maximum: 2
+              multipleOf: 0.05
+              default: 1
+        highlightColor:
+          type: string
+          description: >
+            Accepts a hex value (e.g. #FDB000) or any valid CSS color string
+            (e.g. red, rgb(255,0,0)). Named colors are not enumerated here.
+        textCase:
+          type: object
+          required: [values, default]
+          description: >
+            Allowed values for captions.textCase on create; default means no transform.
+            Ignored when captions.style is BEAST (BEAST is always uppercase).
+          properties:
+            values:
+              type: array
+              items:
+                type: string
+                enum: [default, uppercase, lowercase, titlecase]
+            default:
+              type: string
+              enum: [default]
+            ignoredWhenStyleIs:
+              type: array
+              description: Caption style ids for which textCase is ignored in the product.
+              items:
+                type: string
+                example: BEAST
+
+    ProjectCaptionsInput:
+      type: object
+      description: >
+        Optional captions settings for the generated video. All fields are optional;
+        omitted values use product defaults (captions enabled, NOAH style, bottom alignment,
+        highlight #FDB000, fontSizeScale 1, textCase default). When enabled is false,
+        style/alignment/highlightColor/fontSizeScale/textCase have no effect on the render.
+        When style is BEAST, textCase is ignored (BEAST captions are always uppercase).
+      properties:
+        enabled:
+          type: boolean
+        style:
+          type: string
+          description: One of captionOptions.styles[].id from GET /api/v1/options.
+        alignment:
+          type: string
+          enum: [top, middle, bottom]
+        highlightColor:
+          type: string
+          description: Hex or any valid CSS color string.
+        fontSizeScale:
+          type: number
+          minimum: 0
+          maximum: 2
+          multipleOf: 0.05
+          description: Must be between 0 and 2 in steps of 0.05; default is 1.
+        textCase:
+          type: string
+          enum: [default, uppercase, lowercase, titlecase]
+          description: >
+            Casing for burned-in caption tokens; use captionOptions.textCase.values from
+            GET /api/v1/options. Default is default (as transcribed). Ignored when style is BEAST.
+
+    ProjectMusicInput:
+      type: object
+      description: >
+        Background music track plus editor settings (same shape as stored projectData.music).
+        Prefer this over legacy top-level `musicId` / `customMusicUrl` on create. Do not send both
+        `music` and those top-level fields. Omitted settings use product defaults (volume 0.15,
+        startTime 0, fadeIn/fadeOut 1.5s, enableFadeIn/enableFadeOut false). `id` and
+        `customMusicUrl` are mutually exclusive when both are non-empty.
+      properties:
+        id:
+          type: string
+          maxLength: 120
+          description: >
+            System id from GET /api/v1/options, user custom id, no_music, or auto (resolved at
+            finalization for create; at PATCH time for complete projects).
+        customMusicUrl:
+          type: string
+          format: uri
+          maxLength: 2000
+          description: External MP3 URL.
+        volume:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.15
+        startTime:
+          type: number
+          minimum: 0
+          default: 0
+          description: Start offset in seconds for background music in the timeline.
+        enableFadeIn:
+          type: boolean
+          default: false
+        fadeIn:
+          type: number
+          minimum: 0
+          maximum: 10
+          default: 1.5
+          description: Fade-in duration in seconds when enableFadeIn is true.
+        enableFadeOut:
+          type: boolean
+          default: false
+        fadeOut:
+          type: number
+          minimum: 0
+          maximum: 10
+          default: 1.5
+          description: Fade-out duration in seconds when enableFadeOut is true.
+
+    MusicResolvedState:
+      type: object
+      required:
+        [src, resolvedVia, volume, startTime, enableFadeIn, fadeIn, enableFadeOut, fadeOut]
+      properties:
+        src:
+          type: string
+          description: Resolved audio URL, or empty string when no background music.
+        resolvedVia:
+          type: string
+          enum: [system, custom, external, auto, none]
+        wasAutoFallbackToNoMusic:
+          type: boolean
+          description: True when musicId was auto but could not be resolved from transcript summary.
+        volume:
+          type: number
+        startTime:
+          type: number
+        enableFadeIn:
+          type: boolean
+        fadeIn:
+          type: number
+        enableFadeOut:
+          type: boolean
+        fadeOut:
+          type: number
+
+    OptionsData:
+      type: object
+      required: [requestFields, visualStyles, voiceOptions, musicOptions, captionOptions]
+      properties:
+        requestFields:
+          $ref: "#/components/schemas/RequestFields"
+        captionOptions:
+          $ref: "#/components/schemas/CaptionOptions"
+        visualStyles:
+          type: array
+          items:
+            $ref: "#/components/schemas/VisualStyleOption"
+        voiceOptions:
+          type: object
+          required: [standard, premium]
+          properties:
+            standard:
+              type: array
+              items:
+                $ref: "#/components/schemas/VoiceOption"
+            premium:
+              type: array
+              items:
+                $ref: "#/components/schemas/VoiceOption"
+        musicOptions:
+          type: object
+          required: [auto, system, custom]
+          properties:
+            auto:
+              type: object
+              required: [id, description]
+              properties:
+                id:
+                  type: string
+                  enum: [auto]
+                description:
+                  type: string
+            system:
+              type: array
+              items:
+                $ref: "#/components/schemas/MusicOption"
+            custom:
+              type: array
+              items:
+                $ref: "#/components/schemas/MusicOption"
+
+    OptionsResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/OptionsData"
+
+    ProjectCreateRequest:
+      type: object
+      required:
+        - inputType
+        - content
+        - voiceProvider
+        - voiceId
+        - aspectRatio
+        - videoType
+        - idempotencyKey
+      properties:
+        title:
+          type: string
+        inputType:
+          type: string
+          enum: [script, idea]
+        content:
+          type: string
+          description: Script text or idea text.
+        duration:
+          type: number
+          description: Required when inputType is idea.
+        language:
+          type: string
+          description: Required when inputType is idea.
+        storyType:
+          type: string
+          description: Required when inputType is idea.
+        voiceProvider:
+          type: string
+          enum: [standard, premium]
+          description: >
+            Voice synthesis provider. Must be premium when inputType is script
+            and content exceeds 3,000 characters, or when inputType is idea
+            and duration exceeds 120 seconds. Voice credits follow the shared
+            character-based narration calculator, with standard as the default
+            and premium using the higher premium rate.
+        voiceId:
+          type: string
+        musicId:
+          type: string
+          deprecated: true
+          description: >
+            Legacy. Prefer `music.id`. System music id from GET /api/v1/options
+            (musicOptions.system[].id), no_music, or auto (resolved during finalization).
+        customMusicUrl:
+          type: string
+          format: uri
+          deprecated: true
+          description: Legacy. Prefer `music.customMusicUrl`. External MP3 URL.
+        music:
+          $ref: "#/components/schemas/ProjectMusicInput"
+          description: >
+            Recommended. Track id/url plus volume/fade settings. Mutually exclusive with top-level
+            musicId and customMusicUrl.
+        visualStyle:
+          type: string
+          description: >
+            Visual style ID from GET /api/v1/options. If omitted for
+            ai_image_video or ai_animated_video, Frameloop defaults to the
+            realistic style.
+        aspectRatio:
+          type: string
+          enum: ["9:16", "16:9", "1:1"]
+        videoType:
+          type: string
+          enum: [ai_image_video, ai_animated_video, stock_video]
+        imageModel:
+          type: string
+          enum: [standard, advanced, premium, max]
+          default: standard
+          description: >
+            For ai_image_video: still-image quality tier (standard is default).
+            When set with characters, roster size must fit the tier
+            (standard — none; advanced — up to 2; premium — up to 14; max — up to 16).
+            For ai_animated_video: omit or ignore for still scenes — still-image model follows
+            animationModel (standard/advanced/premium/max tiers), with upgrades when reference images exceed limits.
+            Omitting skips ai_image roster constraint checks; animated projects still enforce
+            limits for the effective still-image tier.
+        animationModel:
+          type: string
+          enum: [standard, advanced, premium, max]
+          default: standard
+          description: >
+            Used only when videoType is ai_animated_video. Chooses image-to-video tier and
+            the base still-image model for scene images. standard — default budget motion;
+            advanced — richer motion with sound effects; premium — cinematic motion with native audio;
+            max — highest-tier motion. Use POST /api/v1/project/estimate for exact credits.
+        animationResolution:
+          type: string
+          enum: [720p, 1080p]
+          default: 720p
+          description: >
+            Used only when videoType is ai_animated_video. 1080p uses higher animation
+            credits per second and requires Standard tier or higher.
+        webhookUrl:
+          type: string
+          format: uri
+          description: Optional HTTPS webhook URL.
+        idempotencyKey:
+          type: string
+        captions:
+          $ref: "#/components/schemas/ProjectCaptionsInput"
+        characters:
+          type: array
+          maxItems: 40
+          description: >
+            Optional consistent characters for image generation. Pass only `id` from
+            GET /api/v1/characters (your library). Use POST /api/v1/characters to upload
+            new characters first.
+            When videoType is ai_image_video and `imageModel` is set, roster size must fit that tier:
+            standard — no characters; advanced — at most 2; premium — at most 14; max — at most 16.
+            For ai_animated_video, limits follow the effective still-image tier derived from animationModel.
+            stock_video accepts characters but does not use them for generation.
+          items:
+            $ref: "#/components/schemas/ProjectCharacterInput"
+      oneOf:
+        - title: Script
+          properties:
+            inputType:
+              const: script
+        - title: Idea
+          properties:
+            inputType:
+              const: idea
+          required: [duration, language, storyType]
+
+    ProjectCharacterInput:
+      type: object
+      additionalProperties: false
+      required: [id]
+      description: >
+        Reference a saved character by library id (from GET /api/v1/characters).
+        Create new entries with POST /api/v1/characters before referencing them here.
+      properties:
+        id:
+          type: string
+          description: Character Store row id.
+
+    SavedCharacterApiItem:
+      type: object
+      required: [id, name, imageUrl]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        imageUrl:
+          type: string
+          format: uri
+
+    CharactersListData:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SavedCharacterApiItem"
+        nextCursor:
+          type: string
+          description: Cursor for the next page when present.
+
+    CharactersListEnvelope:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/CharactersListData"
+
+    CharacterCreateJsonRequest:
+      type: object
+      required: [name, imageUrl]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        imageUrl:
+          type: string
+          format: uri
+          description: HTTPS URL that returns a JPEG, PNG, or WebP image body.
+
+    CharacterSavedPublic:
+      type: object
+      required: [id, name, imageUrl]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        imageUrl:
+          type: string
+          format: uri
+
+    CharacterCreateEnvelope:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/CharacterSavedPublic"
+
+    ProjectCreateData:
+      type: object
+      required: [projectId, chargedCredits, createdAt]
+      properties:
+        projectId:
+          type: string
+        chargedCredits:
+          type: number
+        createdAt:
+          type: string
+          format: date-time
+
+    ProjectCreateResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/ProjectCreateData"
+
+    ProjectEstimateData:
+      type: object
+      required: [estimatedCredits, hasSufficientCredits, availableCredits]
+      properties:
+        estimatedCredits:
+          type: number
+        hasSufficientCredits:
+          type: boolean
+        availableCredits:
+          type: number
+
+    ProjectEstimateResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/ProjectEstimateData"
+
+    PublicApiSceneMediaVideo:
+      type: object
+      required: [type, url]
+      properties:
+        type:
+          type: string
+          enum: [video]
+        url:
+          type: string
+          format: uri
+        stockVideoId:
+          type: integer
+          description: Present when the clip is stock footage (provider id).
+
+    PublicApiSceneMediaImage:
+      type: object
+      required: [type, url]
+      properties:
+        type:
+          type: string
+          enum: [image]
+        url:
+          type: string
+          format: uri
+
+    PublicApiSceneMedia:
+      oneOf:
+        - $ref: "#/components/schemas/PublicApiSceneMediaVideo"
+        - $ref: "#/components/schemas/PublicApiSceneMediaImage"
+
+    PublicApiScene:
+      type: object
+      required: [id, media]
+      properties:
+        id:
+          type: string
+        sceneNo:
+          type: integer
+        dialogueText:
+          type: string
+        media:
+          type: array
+          description: Primary media only for now (typically one item).
+          items:
+            $ref: "#/components/schemas/PublicApiSceneMedia"
+
+    StockSuggestionItem:
+      type: object
+      required: [type, stockVideoId, keyword, url]
+      properties:
+        type:
+          type: string
+          enum: [video]
+        stockVideoId:
+          type: integer
+          description: Pass to PATCH replace_scene_media as media.stockVideoId.
+        keyword:
+          type: string
+        url:
+          type: string
+          format: uri
+          description: Convenience playback URL.
+
+    StockSuggestionsData:
+      type: object
+      required: [sceneId, suggestions]
+      properties:
+        sceneId:
+          type: string
+        suggestions:
+          type: array
+          items:
+            $ref: "#/components/schemas/StockSuggestionItem"
+
+    StockSuggestionsResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/StockSuggestionsData"
+
+    ReplaceSceneMediaMediaStock:
+      type: object
+      required: [type, stockVideoId]
+      properties:
+        type:
+          type: string
+          enum: [video]
+        stockVideoId:
+          type: integer
+          minimum: 1
+      additionalProperties: false
+
+    ReplaceSceneMediaMediaCustom:
+      type: object
+      required: [type, url]
+      properties:
+        type:
+          type: string
+          enum: [video]
+        url:
+          type: string
+          format: uri
+          maxLength: 2000
+      additionalProperties: false
+
+    ReplaceSceneMediaMedia:
+      oneOf:
+        - $ref: "#/components/schemas/ReplaceSceneMediaMediaStock"
+        - $ref: "#/components/schemas/ReplaceSceneMediaMediaCustom"
+      description: Exactly one variant — stockVideoId (stock) or url (custom), not both.
+
+    ReplaceSceneMediaAction:
+      type: object
+      required: [action, sceneId, media]
+      properties:
+        action:
+          type: string
+          enum: [replace_scene_media]
+        sceneId:
+          type: string
+        media:
+          $ref: "#/components/schemas/ReplaceSceneMediaMedia"
+
+    SetMusicAction:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [set_music]
+        musicId:
+          type: string
+          maxLength: 120
+          deprecated: true
+          description: Legacy. Prefer `music.id`. Mutually exclusive with `music` object.
+        customMusicUrl:
+          type: string
+          format: uri
+          maxLength: 2000
+          deprecated: true
+          description: Legacy. Prefer `music.customMusicUrl`. Mutually exclusive with `music` object.
+        music:
+          allOf:
+            - $ref: "#/components/schemas/ProjectMusicInput"
+            - type: object
+              description: >
+                Partial update: include at least one property. Omitted music settings keep current
+                stored values; omit both `id` and `customMusicUrl` to adjust only volume/fades.
+              minProperties: 1
+
+    SetCaptionsAction:
+      type: object
+      required: [action, captions]
+      properties:
+        action:
+          type: string
+          enum: [set_captions]
+        captions:
+          allOf:
+            - $ref: "#/components/schemas/ProjectCaptionsInput"
+            - type: object
+              description: >
+                Partial update: include at least one property. Omitted properties keep the project's
+                current stored values (see GET /api/v1/options captionOptions).
+              minProperties: 1
+
+    PatchProjectRequest:
+      type: object
+      required: [actions]
+      properties:
+        actions:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            oneOf:
+              - $ref: "#/components/schemas/ReplaceSceneMediaAction"
+              - $ref: "#/components/schemas/SetMusicAction"
+              - $ref: "#/components/schemas/SetCaptionsAction"
+
+    ReplaceSceneMediaPatchResult:
+      type: object
+      required: [action, sceneId, status]
+      properties:
+        action:
+          type: string
+          enum: [replace_scene_media]
+        sceneId:
+          type: string
+        status:
+          type: string
+          enum: [success, failed]
+        message:
+          type: string
+
+    SetMusicPatchResult:
+      type: object
+      required: [action, status]
+      properties:
+        action:
+          type: string
+          enum: [set_music]
+        status:
+          type: string
+          enum: [success, failed]
+        message:
+          type: string
+        resolvedMusicUrl:
+          type: string
+          format: uri
+        resolvedVia:
+          type: string
+          enum: [system, custom, external, auto, none]
+        wasAutoFallbackToNoMusic:
+          type: boolean
+        resolvedMusic:
+          $ref: "#/components/schemas/MusicResolvedState"
+          description: Full merged music state after the patch (track + editor settings).
+
+    CaptionsResolvedState:
+      type: object
+      required:
+        [enabled, style, alignment, highlightColor, fontSizeScale, textCase]
+      properties:
+        enabled:
+          type: boolean
+        style:
+          type: string
+        alignment:
+          type: string
+          enum: [top, middle, bottom]
+        highlightColor:
+          type: string
+        fontSizeScale:
+          type: number
+        textCase:
+          type: string
+          enum: [default, uppercase, lowercase, titlecase]
+
+    SetCaptionsPatchResult:
+      type: object
+      required: [action, status]
+      properties:
+        action:
+          type: string
+          enum: [set_captions]
+        status:
+          type: string
+          enum: [success, failed]
+        message:
+          type: string
+        resolvedCaptions:
+          $ref: "#/components/schemas/CaptionsResolvedState"
+
+    PatchProjectData:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            oneOf:
+              - $ref: "#/components/schemas/ReplaceSceneMediaPatchResult"
+              - $ref: "#/components/schemas/SetMusicPatchResult"
+              - $ref: "#/components/schemas/SetCaptionsPatchResult"
+
+    PatchProjectResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/PatchProjectData"
+
+    ProjectStatusData:
+      type: object
+      required: [projectId, status, updatedAt]
+      properties:
+        projectId:
+          type: string
+        status:
+          type: string
+          enum: [queued, in_progress, complete, failed]
+        updatedAt:
+          type: string
+          format: date-time
+        scenes:
+          description: Present only when `status` is `complete`.
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicApiScene"
+
+    ProjectStatusResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/ProjectStatusData"
+
+    RenderStartRequest:
+      type: object
+      required: [idempotencyKey]
+      properties:
+        idempotencyKey:
+          type: string
+        webhookUrl:
+          type: string
+          format: uri
+          description: Optional HTTPS webhook URL.
+
+    RenderStartData:
+      type: object
+      required: [projectId, renderTaskId, status]
+      properties:
+        projectId:
+          type: string
+        renderTaskId:
+          type: string
+        status:
+          type: string
+          enum: [processing]
+        chargedCredits:
+          type: number
+          description: Present when a new render charge is applied.
+
+    RenderStartResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/RenderStartData"
+
+    RenderStatusData:
+      type: object
+      required: [projectId, status]
+      properties:
+        projectId:
+          type: string
+        status:
+          type: string
+          enum: [not_started, queued, processing, completed, failed, cancelled]
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 100
+          nullable: true
+        outputUrl:
+          type: string
+          format: uri
+          nullable: true
+
+    RenderStatusResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/RenderStatusData"
+
+    CreditsData:
+      type: object
+      required: [subscription, topup, total]
+      properties:
+        subscription:
+          type: string
+        topup:
+          type: string
+        total:
+          type: string
+
+    CreditsResponse:
+      allOf:
+        - $ref: "#/components/schemas/ApiMeta"
+        - type: object
+          required: [data]
+          properties:
+            data:
+              $ref: "#/components/schemas/CreditsData"
